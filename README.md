@@ -1,0 +1,1 @@
+# monthly_swing_strading
