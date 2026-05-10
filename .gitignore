@@ -216,3 +216,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Trading System — project-specific
+config/settings.yaml
+data/sessions/*.db
+*.env
+
