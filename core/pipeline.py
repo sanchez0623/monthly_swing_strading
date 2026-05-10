@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -11,7 +12,7 @@ from openai import AsyncOpenAI
 from .llm_client import create_async_client, load_settings
 from .models import ClockResult, PipelineResult, ScreenerResult, ScorerResult
 
-# Ordered pipeline stages (strategy is interactive-only, excluded from auto-chain)
+# Ordered pipeline stages (strategy is single-stock interactive — excluded from auto-chain)
 _SKILL_ORDER = ["screen", "score", "clock"]
 
 _SKILL_TRIGGERS: dict[str, list[str]] = {
@@ -23,7 +24,7 @@ _SKILL_TRIGGERS: dict[str, list[str]] = {
 
 
 def detect_start_skill(query: str) -> str:
-    """Return the first skill in pipeline order whose trigger keywords match."""
+    """Return the first pipeline skill whose trigger keywords match the query."""
     for skill in _SKILL_ORDER:
         if any(kw in query for kw in _SKILL_TRIGGERS[skill]):
             return skill
@@ -67,49 +68,83 @@ async def stream_pipeline(
 ) -> AsyncGenerator[str, None]:
     """Stream the full Skill 1 → 2 → 4 pipeline, yielding text chunks.
 
-    Skill 3 (strategy) is excluded because it requires a single ticker
-    confirmed by the user — run it separately with `cli strategy <ticker>`.
+    Each module is called via run_structured() so that M1's parsed candidates
+    are injected into M2 as a typed JSON list — not raw LLM text.  The human-
+    readable portion (raw_response) is still yielded for display.
+
+    Skill 3 (strategy) is excluded: it requires a single user-confirmed ticker.
+    Run it separately with ``cli strategy <ticker>``.
     """
-    # Deferred imports to avoid circular references at module load time
-    from skills import screener as screener_mod
-    from skills import scorer as scorer_mod
     from skills import clock as clock_mod
+    from skills import scorer as scorer_mod
+    from skills import screener as screener_mod
 
     client = client or create_async_client()
     start_skill = detect_start_skill(user_query)
     start_idx = _SKILL_ORDER.index(start_skill)
 
-    screener_output = ""
+    screener_result: ScreenerResult | None = None
 
     for skill_name in _SKILL_ORDER[start_idx:]:
+
+        # ── M1: 候选池预筛选 ──────────────────────────────────────────────────
         if skill_name == "screen":
-            yield "\n▶ [Skill 1] 候选池预筛选\n\n"
-            chunks: list[str] = []
-            async for chunk in screener_mod.run({"query": user_query}, client):
-                chunks.append(chunk)
-                yield chunk
-            screener_output = "".join(chunks)
-            await _save_session("screen", user_query, screener_output)
+            yield "▶ [Skill 1] 候选池预筛选\n\n"
+            screener_result = await screener_mod.run_structured(
+                {"query": user_query}, client
+            )
+            yield screener_result.raw_response
+            await _save_session("screen", user_query, screener_result.raw_response)
+            n = len(screener_result.candidates)
+            sectors = "、".join(screener_result.mainlines) or "—"
+            yield f"\n\n✓ 主线：{sectors}  |  候选股：{n} 只\n"
 
+        # ── M2: 多维度评分（JSON 串联 M1 输出）─────────────────────────────────
         elif skill_name == "score":
-            if not screener_output:
+            if not screener_result or not screener_result.candidates:
+                yield "\n⚠️  M1 未返回候选股，跳过评分步骤。\n"
                 break
-            yield "\n\n▶ [Skill 2] 多维度评分\n\n"
-            chunks = []
-            async for chunk in scorer_mod.run({"candidates": screener_output}, client):
-                chunks.append(chunk)
-                yield chunk
-            await _save_session("score", "from screener output", "".join(chunks))
 
+            yield "\n\n▶ [Skill 2] 多维度评分\n\n"
+
+            # Pass typed candidates as a JSON string — clean contract, not raw text
+            candidates_json = json.dumps(
+                [c.model_dump(exclude={"gain_10d", "pullback_line", "volume_ratio"})
+                 for c in screener_result.candidates],
+                ensure_ascii=False,
+                indent=2,
+            )
+            scorer_input = {
+                "candidates": candidates_json,
+                "mainlines": screener_result.mainlines,
+            }
+            scorer_result = await scorer_mod.run_structured(scorer_input, client)
+            yield scorer_result.raw_response
+            await _save_session(
+                "score", candidates_json[:300], scorer_result.raw_response
+            )
+            if scorer_result.top3:
+                yield f"\n\n✓ 首选标的：{'、'.join(scorer_result.top3)}\n"
+            disqualified = [r for r in scorer_result.rankings if not r.qualified]
+            if disqualified:
+                names = "、".join(r.name for r in disqualified)
+                yield f"⚠️  以下标的总分 ≤ 60，不纳入建仓：{names}\n"
+
+        # ── M4: 策略时钟 ──────────────────────────────────────────────────────
         elif skill_name == "clock":
             yield "\n\n▶ [Skill 4] 策略时钟\n\n"
-            chunks = []
-            async for chunk in clock_mod.run({"context": user_query}, client):
-                chunks.append(chunk)
-                yield chunk
-            await _save_session("clock", user_query, "".join(chunks))
+            clock_result = await clock_mod.run_structured(
+                {"context": user_query}, client
+            )
+            yield clock_result.raw_response
+            await _save_session("clock", user_query, clock_result.raw_response)
+            if clock_result.next_consultation:
+                yield f"\n\n⏰ 下次建议咨询：{clock_result.next_consultation}\n"
 
-    yield "\n\n✅ 流水线执行完毕。如需生成单股交易策略，请运行：python -m cli strategy <股票代码>\n"
+    yield (
+        "\n\n✅ 流水线执行完毕。"
+        "如需为单只股票生成完整交易策略，请运行：python -m cli strategy <股票代码>\n"
+    )
 
 
 async def run_full_pipeline(
@@ -117,39 +152,53 @@ async def run_full_pipeline(
     client: AsyncOpenAI | None = None,
     on_chunk: Callable[[str], None] | None = None,
 ) -> PipelineResult:
-    """Non-streaming pipeline that collects results and returns PipelineResult.
+    """Non-streaming wrapper: collect pipeline output into a PipelineResult.
 
-    Use stream_pipeline() for real-time streaming output.
+    Prefer stream_pipeline() for real-time output. Use this when you need
+    the fully parsed result objects (e.g. from the FastAPI /api/pipeline endpoint).
     """
+    from skills import clock as clock_mod
+    from skills import scorer as scorer_mod
+    from skills import screener as screener_mod
+
+    client = client or create_async_client()
+    start_skill = detect_start_skill(user_query)
+    start_idx = _SKILL_ORDER.index(start_skill)
+
     result = PipelineResult()
-    screener_raw = ""
-    scorer_raw = ""
-    clock_raw = ""
+    screener_result: ScreenerResult | None = None
 
-    async for chunk in stream_pipeline(user_query, client):
-        if on_chunk:
-            on_chunk(chunk)
-        # Accumulate raw chunks for result assembly (simplified — no section parsing)
-        if "▶ [Skill 1]" in chunk:
-            screener_raw = ""
-        elif "▶ [Skill 2]" in chunk:
-            scorer_raw = ""
-        elif "▶ [Skill 4]" in chunk:
-            clock_raw = ""
-        else:
-            # Append to the last active buffer
-            if clock_raw is not None:
-                clock_raw += chunk
-            elif scorer_raw is not None:
-                scorer_raw += chunk
-            else:
-                screener_raw += chunk
+    for skill_name in _SKILL_ORDER[start_idx:]:
+        if skill_name == "screen":
+            screener_result = await screener_mod.run_structured(
+                {"query": user_query}, client
+            )
+            result.screener = screener_result
+            if on_chunk:
+                on_chunk(screener_result.raw_response)
 
-    if screener_raw:
-        result.screener = ScreenerResult(raw_response=screener_raw)
-    if scorer_raw:
-        result.scorer = ScorerResult(raw_response=scorer_raw)
-    if clock_raw:
-        result.clock = ClockResult(raw_response=clock_raw)
+        elif skill_name == "score":
+            if not screener_result or not screener_result.candidates:
+                break
+            candidates_json = json.dumps(
+                [c.model_dump(exclude={"gain_10d", "pullback_line", "volume_ratio"})
+                 for c in screener_result.candidates],
+                ensure_ascii=False,
+            )
+            scorer_result = await scorer_mod.run_structured(
+                {"candidates": candidates_json, "mainlines": screener_result.mainlines},
+                client,
+            )
+            result.scorer = scorer_result
+            if on_chunk:
+                on_chunk(scorer_result.raw_response)
+
+        elif skill_name == "clock":
+            clock_result = await clock_mod.run_structured(
+                {"context": user_query}, client
+            )
+            result.clock = clock_result
+            if on_chunk:
+                on_chunk(clock_result.raw_response)
 
     return result
